@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Send files directly between devices. Nothing is uploaded or stored." />
+    <!-- The room link is the key to the room, so send only the origin, never the path, as a referrer.
+         Firebase needs the origin to check the domain-restricted API key. -->
+    <meta name="referrer" content="strict-origin" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <title>DebDrop</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

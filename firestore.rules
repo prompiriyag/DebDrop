@@ -1,0 +1,176 @@
+rules_version = '2';
+
+// DebDrop only stores room metadata and WebRTC handshake messages. File contents never reach Firestore.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function roomOf(roomId) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)).data;
+    }
+
+    // A room accepts new members for 10 minutes plus whatever the host added, unless locked.
+    function acceptsMembers(roomId) {
+      let room = roomOf(roomId);
+      return room.locked == false
+        && request.time < room.createdAt + duration.value(10 + room.extraMinutes, 'm');
+    }
+
+    // A room takes new files and handshakes for 70 minutes after it was created
+    // (the longest join window, 60 minutes, plus 10). After that it can only be read, left or closed.
+    function roomActive(roomId) {
+      return request.time < roomOf(roomId).createdAt + duration.value(70, 'm');
+    }
+
+    function isHost(roomId) {
+      return roomOf(roomId).hostUid == request.auth.uid;
+    }
+
+    // The slot document proves membership: it exists only for a joined member and names its owner.
+    function isMemberAt(roomId, slot) {
+      return get(/databases/$(database)/documents/rooms/$(roomId)/members/$(slot)).data.uid == request.auth.uid;
+    }
+
+    match /rooms/{roomId} {
+      // The room id is an unguessable capability, so listing is never allowed.
+      allow get: if signedIn();
+      allow list: if false;
+
+      // A room is created in the same batch as its host's limits record, which allows one room
+      // every 10 seconds per user (see /limits below).
+      allow create: if signedIn()
+        && roomId.matches('^[0-9a-f-]{36}$')
+        && request.resource.data.keys().hasOnly(['hostUid', 'createdAt', 'deleteAt', 'locked', 'extraMinutes', 'banned'])
+        && request.resource.data.hostUid == request.auth.uid
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.deleteAt is timestamp
+        && request.resource.data.locked == false
+        && request.resource.data.extraMinutes == 0
+        && request.resource.data.banned == []
+        && getAfter(/databases/$(database)/documents/limits/$(request.auth.uid)).data.lastRoomAt == request.time;
+
+      allow update: if signedIn()
+        && resource.data.hostUid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked', 'extraMinutes', 'banned'])
+        && request.resource.data.locked is bool
+        && request.resource.data.extraMinutes is int
+        && request.resource.data.extraMinutes >= resource.data.extraMinutes
+        && request.resource.data.extraMinutes <= 50
+        && request.resource.data.banned is list
+        && request.resource.data.banned.size() <= 50;
+
+      // Leaving as host closes the room for everyone. The app deletes its members and offers first.
+      allow delete: if signedIn() && resource.data.hostUid == request.auth.uid;
+
+      // Slots m0..m7 cap the room at eight members: a taken slot cannot be created again.
+      match /members/{slot} {
+        allow read: if signedIn();
+
+        allow create: if signedIn()
+          && slot.matches('^m[0-7]$')
+          && request.resource.data.keys().hasOnly(['uid', 'name', 'joinedAt', 'deleteAt'])
+          && request.resource.data.uid == request.auth.uid
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 32
+          && request.resource.data.joinedAt == request.time
+          && request.resource.data.deleteAt is timestamp
+          && acceptsMembers(roomId)
+          && !(request.auth.uid in roomOf(roomId).banned);
+
+        // Rejoining after a refresh is allowed even when the room is locked, unless banned.
+        allow update: if signedIn()
+          && resource.data.uid == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['joinedAt', 'name'])
+          && request.resource.data.joinedAt == request.time
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 32
+          && !(request.auth.uid in roomOf(roomId).banned);
+
+        allow delete: if signedIn()
+          && (resource.data.uid == request.auth.uid || isHost(roomId));
+      }
+
+      // Each member shares at most 30 files at a time: offer ids are "<slot>-<0..29>",
+      // and an id that is already taken cannot be created again.
+      match /offers/{offerId} {
+        allow read: if signedIn();
+
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['ownerUid', 'slot', 'name', 'size', 'type', 'createdAt', 'deleteAt'])
+          && request.resource.data.ownerUid == request.auth.uid
+          && request.resource.data.slot is string
+          && request.resource.data.slot.matches('^m[0-7]$')
+          && offerId.matches('^' + request.resource.data.slot + '-[12]?[0-9]$')
+          && isMemberAt(roomId, request.resource.data.slot)
+          && roomActive(roomId)
+          && request.resource.data.name is string
+          && request.resource.data.name.size() > 0
+          && request.resource.data.name.size() <= 255
+          && request.resource.data.size is int
+          && request.resource.data.size >= 0
+          && request.resource.data.type is string
+          && request.resource.data.type.size() <= 127
+          && request.resource.data.createdAt == request.time
+          && request.resource.data.deleteAt is timestamp;
+
+        allow update: if false;
+        allow delete: if signedIn()
+          && (resource.data.ownerUid == request.auth.uid || isHost(roomId));
+      }
+
+      // Handshake messages are private to the two devices involved: they carry network addresses.
+      match /signals/{signalId} {
+        // Sender and recipient must both hold a slot in the room right now, so nothing can be
+        // addressed to a made-up recipient who would never read and delete it.
+        // An SDP measures under 1 KB in Chrome; 8000 leaves room for devices with many network interfaces.
+        allow create: if signedIn()
+          && request.resource.data.keys().hasOnly(['from', 'to', 'slot', 'toSlot', 'kind', 'session', 'sdp', 'ts', 'deleteAt'])
+          && request.resource.data.from == request.auth.uid
+          && request.resource.data.slot is string
+          && request.resource.data.slot.matches('^m[0-7]$')
+          && isMemberAt(roomId, request.resource.data.slot)
+          && request.resource.data.to is string
+          && request.resource.data.to != request.auth.uid
+          && request.resource.data.toSlot is string
+          && request.resource.data.toSlot.matches('^m[0-7]$')
+          && get(/databases/$(database)/documents/rooms/$(roomId)/members/$(request.resource.data.toSlot)).data.uid == request.resource.data.to
+          && roomActive(roomId)
+          && request.resource.data.kind in ['offer', 'answer', 'retry']
+          && request.resource.data.session is string
+          && request.resource.data.session.size() <= 64
+          && request.resource.data.sdp is string
+          && request.resource.data.sdp.size() <= 8000
+          && request.resource.data.ts is int
+          && request.resource.data.deleteAt is timestamp;
+
+        // The recipient consumes a message; the sender clears its unread ones on leaving.
+        allow read, delete: if signedIn()
+          && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
+        allow update: if false;
+      }
+    }
+
+    // When each user last created a room. A room can only be created in a batch that also moves
+    // this record to the time of the write, and the record only moves forward 10 seconds or more
+    // after its last value, so one user creates at most one room every 10 seconds.
+    match /limits/{uid} {
+      function validLimit() {
+        return request.resource.data.keys().hasOnly(['lastRoomAt', 'deleteAt'])
+          && request.resource.data.lastRoomAt == request.time
+          && request.resource.data.deleteAt is timestamp;
+      }
+
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow list: if false;
+      allow create: if signedIn() && request.auth.uid == uid && validLimit();
+      allow update: if signedIn() && request.auth.uid == uid && validLimit()
+        && request.time >= resource.data.lastRoomAt + duration.value(10, 's');
+      allow delete: if false;
+    }
+  }
+}
